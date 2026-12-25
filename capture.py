@@ -43,6 +43,9 @@ class LivePacketCapture:
         dns_detector=None,
         on_dns_alert=None,
         dns_window_seconds=60.0,
+        telemetry_callback=None,
+        dns_telemetry_callback=None,
+        telemetry_interval=1.0,
     ):
         self.detector = detector
         self.on_alert = on_alert
@@ -56,6 +59,9 @@ class LivePacketCapture:
         # verdict never touches self.detector or vice versa.
         self.dns_detector = dns_detector
         self.on_dns_alert = on_dns_alert
+        self.telemetry_callback = telemetry_callback
+        self.dns_telemetry_callback = dns_telemetry_callback
+        self.telemetry_interval = max(float(telemetry_interval), 0.1)
         self.dns_window = DNSWindowTracker(window_seconds=dns_window_seconds) if DNSWindowTracker else None
         self.dns_last_alert = {}
         configured_interface = (interface or os.getenv("NIDS_CAPTURE_INTERFACE") or "").strip()
@@ -73,6 +79,7 @@ class LivePacketCapture:
         self.syn_windows = defaultdict(deque)
         self.last_alert = {}
         self.capture_history = deque(maxlen=300)
+        self.telemetry_last_report = {}
         # Bounded ambient-traffic event log, used only to build baseline metrics
         # windows (see _metrics_loop). Independent of self.flows / detection.
         self.metric_events = deque(maxlen=8000)
@@ -294,6 +301,45 @@ class LivePacketCapture:
                 while syn_window and now - syn_window[0] > 1:
                     syn_window.popleft()
                 source_syn_count = len(syn_window)
+                telemetry_report = None
+                if self.telemetry_callback is not None:
+                    if now - self.telemetry_last_report.get(source, 0) >= self.telemetry_interval:
+                        self.telemetry_last_report[source] = now
+                        telemetry_report = {
+                            "source_ip": source,
+                            "destination_ip": destination,
+                            "source_port": source_port,
+                            "destination_port": destination_port,
+                            "protocol": proto,
+                            "features": features,
+                            "unique_destination_ports": len(distinct_ports),
+                            "source_syn_count": source_syn_count,
+                            "window_seconds": 5,
+                        }
+            if self.telemetry_callback is not None:
+                if telemetry_report is not None:
+                    try:
+                        self.telemetry_callback(telemetry_report)
+                    except Exception as exc:
+                        with self.lock:
+                            self.callback_errors += 1
+                            self.last_error = f"telemetry callback: {type(exc).__name__}: {exc}"
+                if (self.dns_telemetry_callback is not None and DNS is not None
+                        and DNSQR is not None and packet.haslayer(DNS)
+                        and packet[DNS].qr == 0 and packet.haslayer(DNSQR)):
+                    try:
+                        qname = packet[DNSQR].qname
+                        if isinstance(qname, bytes):
+                            qname = qname.decode("ascii", errors="ignore")
+                        self.dns_telemetry_callback({
+                            "kind": "dns_query",
+                            "qname": str(qname).rstrip("."),
+                        })
+                    except Exception as exc:
+                        with self.lock:
+                            self.callback_errors += 1
+                            self.last_error = f"dns telemetry callback: {type(exc).__name__}: {exc}"
+                return
             if self.recon_engine is not None:
                 recon_finding = self.recon_engine.observe(source, destination_port, ts=now)
                 if recon_finding and self.on_recon:
@@ -410,6 +456,11 @@ class LivePacketCapture:
             "backend": self.backend,
             "status": self.status,
             "interface": self.interface,
+            "visibility_note": (
+                "Capture sees only traffic delivered to this interface. To monitor other "
+                "LAN devices, use a gateway/router capture point or a switch SPAN/mirror "
+                "port; ordinary Wi-Fi clients cannot see other clients' unicast traffic."
+            ),
             "filter": self.packet_filter,
             "packet_count": self.packet_count,
             "callback_errors": self.callback_errors,

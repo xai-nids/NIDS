@@ -198,6 +198,7 @@ The attacker never knows which type was launched until the detector independentl
 | `GET` | `/api/incidents` | All incidents (list) |
 | `GET` | `/api/incidents/<id>` | Single incident with full timeline |
 | `GET` | `/api/report.pdf` | PDF report of current session |
+| `POST` | `/api/v1/sensors/flows` | Authenticated host-sensor feature telemetry; the central model classifies it |
 
 ### Attack Control (role-gated � 403 for non-attackers)
 
@@ -258,6 +259,14 @@ NIDS_SECRET_KEY=nids-live-demo
 NIDS_CAPTURE_INTERFACE=
 NIDS_CAPTURE_FILTER=ip and (tcp or udp)
 NIDS_CAPTURE_ENABLED=1
+# Enable passive DoS/PortScan alerting on traffic visible at this interface
+NIDS_CAPTURE_ALERTS_ENABLED=0
+
+# Distributed host sensors (blank token disables ingestion)
+NIDS_SENSOR_TOKEN=
+# Sensor process only:
+NIDS_SENSOR_SERVER=http://192.168.1.25:5000
+NIDS_SENSOR_INTERFACE=
 
 # DoS/PortScan attack target (RFC1918 auto-discovery if blank)
 NIDS_ATTACK_TARGET=
@@ -273,6 +282,43 @@ ALLOWED_ATTACK_TYPES=DOS,PORTSCAN,DNS_TUNNEL
 ATTACK_CORRELATION_TIMEOUT_SECONDS=30
 ```
 
+### Monitor multiple computers on one LAN
+
+Choose either or both deployment modes:
+
+1. **Central capture:** configure `NIDS_CAPTURE_INTERFACE` on the server to the
+   desired Scapy/Npcap interface (or leave blank/`auto` for the default route)
+   and set `NIDS_CAPTURE_ALERTS_ENABLED=1` for passive DoS/PortScan alerts.
+   The default `0` preserves the existing authorized-test-only capture behavior.
+   For visibility across devices, place the capture host on the gateway/router
+   or configure a switch SPAN/mirror port to deliver the LAN traffic to that
+   interface. `/health` and `/api/v1/test/capture` expose the selected interface
+   and a capture-visibility note.
+2. **Per-host sensors:** set a long random `NIDS_SENSOR_TOKEN` on the central
+   server and the same token plus `NIDS_SENSOR_SERVER` on each monitored
+   computer. Install the project requirements and Scapy/Npcap, then run
+   `python sensor.py` on each host (optionally set `NIDS_SENSOR_INTERFACE`).
+   Sensors send bounded flow-feature summaries and DNS query names; the server
+   authenticates and validates them, derives DNS features and runs the existing
+   central flow/DNS detectors, then creates normal alerts with existing
+   explanation and available SHAP fields. Caller-supplied labels are rejected.
+   Sensor reports are limited to 120/minute per reporting IP and alerts are
+   deduplicated per source/type.
+
+The sensor endpoint is disabled until a token is configured. Keep it on a
+trusted LAN, restrict access with the host firewall, and use HTTPS (for example
+through a trusted reverse proxy) if traffic crosses an untrusted network:
+the shared bearer token is a credential. The alert source is the HTTP peer IP,
+not the source IP claimed in the payload; NAT/proxies therefore merge or mask
+host identity unless the deployment supplies a protected, host-addressable
+network path.
+
+**Visibility caveat:** a normal Wi-Fi client can generally capture its own
+traffic and broadcast/multicast frames, but cannot see other clients'
+unicast traffic. Selecting a Wi-Fi interface does not turn it into a monitor
+mode adapter. Use gateway capture, a wired switch mirror/SPAN port, or one
+authenticated sensor per endpoint for broader LAN coverage.
+
 ---
 
 ## 9. Project Structure
@@ -287,6 +333,7 @@ NIDS-full/
 +-- attack_generator.py           # Bounded DoS / PortScan generator
 +-- attack_orchestrator.py        # Random 3-way attack orchestration
 +-- capture.py                    # Scapy / Npcap live packet capture
++-- sensor.py                     # Optional per-host telemetry-forwarding agent
 +-- baseline.py                   # Adaptive traffic baseline + drift detection
 +-- recon.py                      # Multi-window reconnaissance engine
 +-- identity.py                   # Source IP -> session identity registry

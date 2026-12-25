@@ -17,6 +17,9 @@ import ipaddress
 import os
 import secrets
 import threading
+import math
+import json
+import re
 from io import BytesIO
 from collections import deque, defaultdict
 from pathlib import Path
@@ -28,7 +31,7 @@ from flask import (
 )
 from flask_socketio import SocketIO, emit, join_room
 
-from detector import AnomalyDetector
+from detector import AnomalyDetector, FEATURE_NAMES, LEGACY_FEATURE_ALIASES
 from capture import LivePacketCapture
 from explanation import generate_attack_explanation
 from attack_generator import AuthorizedAttackGenerator
@@ -39,12 +42,18 @@ from risk import RiskEngine
 from incidents import IncidentEngine
 from sessions import SessionRegistry, CLIENT, ATTACKER
 from dns_detector import DNSTunnelDetector
+from dns_features import DNSWindowTracker, extract_stateless as extract_dns_features
 from dns_attack_generator import DNSTunnelTestGenerator
 from attack_orchestrator import AttackOrchestrator, DOS, PORTSCAN, DNS_TUNNEL
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.getenv("NIDS_SECRET_KEY", "nids-live-demo")
 MAX_FILE_BYTES = int(os.getenv("NIDS_MAX_FILE_BYTES", str(250 * 1024 * 1024)))
+SENSOR_TOKEN = os.getenv("NIDS_SENSOR_TOKEN", "").strip()
+CAPTURE_ALERTS_ENABLED = os.getenv("NIDS_CAPTURE_ALERTS_ENABLED", "0").lower() in {
+    "1", "true", "yes",
+}
+SENSOR_MAX_BODY_BYTES = 16 * 1024
 SOCKET_BUFFER_BYTES = (MAX_FILE_BYTES * 4 // 3) + (1024 * 1024)
 socketio = SocketIO(app, async_mode="threading", max_http_buffer_size=SOCKET_BUFFER_BYTES)
 
@@ -52,6 +61,7 @@ socketio = SocketIO(app, async_mode="threading", max_http_buffer_size=SOCKET_BUF
 detector = AnomalyDetector()
 attack_generator = AuthorizedAttackGenerator()
 dns_tunnel_detector = DNSTunnelDetector()
+distributed_dns_window = DNSWindowTracker()
 dns_test_generator = DNSTunnelTestGenerator()
 
 # per-connection activity timestamps (sliding window), for feature extraction
@@ -103,6 +113,20 @@ session_registry = SessionRegistry()
 attack_test_log = {}
 demo_lock = threading.Lock()
 demo_thread = None
+sensor_request_lock = threading.Lock()
+sensor_requests = {}
+sensor_last_alert = {}
+SENSOR_FEATURE_KEYS = set(FEATURE_NAMES)
+SENSOR_FEATURE_KEYS.update(alias for aliases in LEGACY_FEATURE_ALIASES.values() for alias in aliases)
+SENSOR_FEATURE_KEYS.update({
+    "total_bwd_packets", "total_length_of_fwd_packets", "total_length_of_bwd_packets",
+    "flow_bytes_per_s", "fwd_packets_per_s", "bwd_packets_per_s",
+    "min_packet_length", "max_packet_length", "packet_length_mean", "packet_length_std",
+    "average_packet_size", "down_up_ratio", "syn_flag_count", "rst_flag_count",
+    "ack_flag_count", "fin_flag_count", "flow_iat_mean", "flow_iat_std",
+    "flow_iat_max", "flow_iat_min", "fwd_iat_total", "fwd_iat_mean",
+    "bwd_iat_total", "bwd_iat_mean",
+})
 
 
 def _handle_traffic_metrics(metrics):
@@ -1077,12 +1101,13 @@ def _finish_alert(report, source):
 
 
 def publish_live_alert(report):
-    """Publish a confirmed CICIDS Random Forest (DoS/PortScan) alert. Only
-    active during an authorized test window; the threat_type/severity below
-    come from the detection pipeline itself (capture.py), never from which
-    test the orchestrator happened to launch -- see attack_orchestrator.py's
-    module docstring for why that independence matters."""
-    if not _attack_window_is_open():
+    """Publish a CICIDS DoS/PortScan result from capture or sensor telemetry.
+
+    Raw capture is test-window-only by default; continuous capture alerts are
+    an explicit deployment opt-in. Class and severity always come from the
+    detector, never from the test orchestrator.
+    """
+    if not _attack_window_is_open() and not CAPTURE_ALERTS_ENABLED:
         return
     report["severity"] = "CRITICAL" if report.get("threat_type") == "DoS" else "HIGH"
     report.setdefault(
@@ -1112,6 +1137,224 @@ def publish_dns_alert(report):
             "by the security test policy.",
         )
     _finish_alert(report, source)
+
+
+def _sensor_rate_allowed(source_ip):
+    now = time.time()
+    with sensor_request_lock:
+        requests_for_source = sensor_requests.setdefault(source_ip, deque())
+        while requests_for_source and now - requests_for_source[0] >= 60:
+            requests_for_source.popleft()
+        if len(requests_for_source) >= 120:
+            return False
+        requests_for_source.append(now)
+        if len(sensor_requests) > 512:
+            oldest = next(iter(sensor_requests))
+            if oldest != source_ip:
+                sensor_requests.pop(oldest, None)
+    return True
+
+
+def _valid_sensor_report(payload):
+    """Validate bounded sensor telemetry; classification is never accepted from the caller."""
+    kind = payload.get("kind", "flow") if isinstance(payload, dict) else None
+    if kind == "dns_query":
+        if set(payload) - {"kind", "qname"}:
+            return None
+        qname = payload.get("qname")
+        if not isinstance(qname, str) or not 1 <= len(qname) <= 253:
+            return None
+        labels = qname.split(".")
+        if (any(not 1 <= len(label) <= 63 for label in labels)
+                or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", qname)):
+            return None
+        return {"kind": "dns_query", "qname": qname}
+    if kind != "flow":
+        return None
+    allowed_fields = {
+        "kind", "source_ip", "destination_ip", "source_port", "destination_port",
+        "protocol", "features", "unique_destination_ports", "source_syn_count",
+        "window_seconds",
+    }
+    if not isinstance(payload, dict) or set(payload) - allowed_fields:
+        return None
+    features = payload.get("features")
+    if not isinstance(features, dict) or not features or len(features) > 64:
+        return None
+    clean_features = {}
+    for name, value in features.items():
+        if (not isinstance(name, str) or name not in SENSOR_FEATURE_KEYS
+                or isinstance(value, bool) or not isinstance(value, (int, float))
+                or value < 0 or value > 1e12 or not math.isfinite(float(value))):
+            return None
+        clean_features[name] = float(value)
+
+    clean = {"kind": "flow", "features": clean_features}
+    for field in ("source_ip", "destination_ip"):
+        value = payload.get(field)
+        if value is not None:
+            if not isinstance(value, str):
+                return None
+            try:
+                clean[field] = str(ipaddress.ip_address(value))
+            except (TypeError, ValueError):
+                return None
+    for field in ("source_port", "destination_port"):
+        value = payload.get(field)
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 65535:
+                return None
+            clean[field] = value
+    protocol = payload.get("protocol", "TCP")
+    if not isinstance(protocol, str) or protocol.upper() not in {"TCP", "UDP", "ICMP"}:
+        return None
+    clean["protocol"] = protocol.upper()
+
+    for field, maximum in (("unique_destination_ports", 65535), ("source_syn_count", 1_000_000)):
+        value = payload.get(field, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+            return None
+        clean[field] = value
+    window = payload.get("window_seconds", 5)
+    if (isinstance(window, bool) or not isinstance(window, (int, float))
+            or window < 1 or window > 300 or not math.isfinite(float(window))):
+        return None
+    clean["window_seconds"] = float(window)
+    return clean
+
+
+@app.route("/api/v1/sensors/flows", methods=["POST"])
+def api_v1_sensor_flows():
+    """Ingest authenticated host-sensor features and classify them centrally."""
+    if not SENSOR_TOKEN:
+        return jsonify({"error": "Distributed sensors are not configured."}), 503
+    authorization = request.headers.get("Authorization", "")
+    scheme, _, supplied_token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not supplied_token or not secrets.compare_digest(
+        supplied_token.encode("utf-8"), SENSOR_TOKEN.encode("utf-8")
+    ):
+        return jsonify({"error": "Sensor authentication required."}), 401
+    if request.content_length is not None and request.content_length > SENSOR_MAX_BODY_BYTES:
+        return jsonify({"error": "Sensor report is too large."}), 413
+    if not request.is_json:
+        return jsonify({"error": "Sensor report must be JSON."}), 415
+    raw_body = request.stream.read(SENSOR_MAX_BODY_BYTES + 1)
+    if len(raw_body) > SENSOR_MAX_BODY_BYTES:
+        return jsonify({"error": "Sensor report is too large."}), 413
+    try:
+        payload = json.loads(raw_body)
+    except (TypeError, ValueError):
+        payload = None
+    report = _valid_sensor_report(payload)
+    if report is None:
+        return jsonify({"error": "Invalid sensor telemetry."}), 400
+    try:
+        reporting_source = str(ipaddress.ip_address(request.remote_addr or ""))
+    except ValueError:
+        return jsonify({"error": "Unable to identify sensor reporting source."}), 400
+    if not _sensor_rate_allowed(reporting_source):
+        return jsonify({"error": "Sensor report rate limit exceeded."}), 429
+
+    if report["kind"] == "dns_query":
+        features = extract_dns_features(report["qname"])
+        label, confidence, shap_values = dns_tunnel_detector.classify(features)
+        window = distributed_dns_window.observe(
+            reporting_source,
+            report["qname"],
+            label == "DNS_TUNNELING",
+            confidence,
+            ts=time.time(),
+        )
+        if not window["window_flag"]:
+            return jsonify({"accepted": True, "alerted": False}), 202
+        alert_key = (reporting_source, "DNS_TUNNELING")
+        now = time.time()
+        with sensor_request_lock:
+            if now - sensor_last_alert.get(alert_key, 0) < 20:
+                return jsonify({"accepted": True, "alerted": False, "suppressed": True}), 202
+            sensor_last_alert[alert_key] = now
+            if len(sensor_last_alert) > 512:
+                sensor_last_alert.pop(next(iter(sensor_last_alert)))
+        alert = {
+            "ts": now,
+            "source": reporting_source,
+            "source_ip": reporting_source,
+            "destination": report["qname"],
+            "destination_ip": None,
+            "fqdn": report["qname"],
+            "threat_type": "DNS_TUNNELING",
+            "severity": "HIGH",
+            "prediction": label,
+            "confidence": round(float(confidence), 1),
+            "detection_method": (
+                f"DNS feature pipeline + "
+                f"{dns_tunnel_detector.metadata.get('model_name', 'dns_tunnel_rf')}"
+            ),
+            "traffic_source": "Authenticated distributed host sensor (DNS)",
+            "identity": identity_registry.context_for(reporting_source),
+            "features": features,
+            "shap": shap_values or [],
+            "window": window,
+            "observed_rule": (
+                f"{window['window_suspicious']}/{window['window_total']} DNS queries from this "
+                f"sensor in the last {distributed_dns_window.window_seconds:.0f}s "
+                "were centrally classified as tunneling-like."
+            ),
+        }
+        _finish_alert(alert, reporting_source)
+        return jsonify({"accepted": True, "alerted": True}), 202
+
+    features = report["features"]
+    distinct_ports = report["unique_destination_ports"]
+    if not distinct_ports:
+        distinct_ports = int(features.get("unique_destination_ports", 0))
+    label, probability, shap_values = detector.classify_live(
+        features,
+        distinct_ports=distinct_ports,
+        source_syn_count=report["source_syn_count"],
+    )
+    if label not in {"DoS", "PortScan"} or probability < 0.85:
+        return jsonify({"accepted": True, "alerted": False}), 202
+
+    now = time.time()
+    alert_key = (reporting_source, label)
+    with sensor_request_lock:
+        if now - sensor_last_alert.get(alert_key, 0) < 10:
+            return jsonify({"accepted": True, "alerted": False, "suppressed": True}), 202
+        sensor_last_alert[alert_key] = now
+        if len(sensor_last_alert) > 512:
+            sensor_last_alert.pop(next(iter(sensor_last_alert)))
+    alert = {
+        "ts": now,
+        "source": reporting_source,
+        "source_ip": reporting_source,
+        "destination": report.get("destination_ip") or "network",
+        "destination_ip": report.get("destination_ip"),
+        "source_port": report.get("source_port"),
+        "destination_port": report.get("destination_port"),
+        "protocol": report["protocol"],
+        "threat_type": label,
+        "severity": "CRITICAL" if label == "DoS" else "HIGH",
+        "prediction": label,
+        "confidence": round(float(probability) * 100, 1),
+        "detection_method": "CICIDS-2017 Random Forest + authenticated host-sensor telemetry",
+        "traffic_source": "Authenticated distributed host sensor",
+        "identity": identity_registry.context_for(reporting_source),
+        "features": {
+            **features,
+            "unique_destination_ports": distinct_ports,
+            "window_seconds": report["window_seconds"],
+        },
+        "shap": shap_values or [],
+        "observed_rule": (
+            f"Central classifier independently classified authenticated host-sensor "
+            f"telemetry as {label}; {distinct_ports} distinct destination ports and "
+            f"{report['source_syn_count']} SYN packets were reported in "
+            f"{report['window_seconds']:g} seconds."
+        ),
+    }
+    _finish_alert(alert, reporting_source)
+    return jsonify({"accepted": True, "alerted": True}), 202
 
 
 @app.route("/api/alerts")

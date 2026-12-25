@@ -48,6 +48,7 @@ appropriate operating-system permissions, and a separate capture integration.
 | `explanation.py` | Evidence-backed structured explanations for DoS and port-scan alerts |
 | `detector.py` | CICIDS-2017 training, shared flow features, prediction, optional SHAP attribution |
 | `capture.py` | Optional Scapy/Npcap flow aggregation and live model scoring |
+| `sensor.py` | Optional per-host Scapy capture agent forwarding features to the central server |
 | `terminal_client.py` | Interactive terminal room client with chat, files, and authorized packet tests |
 | `attack_generator.py` | Private-LAN-only bounded Scapy packet generation |
 | `templates/client.html` | Responsive browser communication client |
@@ -113,6 +114,29 @@ http://192.168.1.25:5000/monitor
 
 If another device cannot connect, check the Windows firewall and allow inbound
 TCP traffic for port `5000`.
+
+### Monitor traffic from multiple computers
+
+Central capture must receive the traffic: explicitly set `NIDS_CAPTURE_INTERFACE`
+to the Scapy/Npcap interface name, or leave it blank/`auto` for the default
+route. Set `NIDS_CAPTURE_ALERTS_ENABLED=1` to emit passive DoS/PortScan alerts;
+the default `0` retains the existing test-window-only behavior. To see other
+devices' unicast flows, capture at the gateway or configure
+a switch SPAN/mirror port to feed the selected interface. A normal Wi-Fi client
+cannot see other clients' unicast traffic simply by selecting its wireless
+interface.
+
+Alternatively, deploy `sensor.py` on each computer. Configure a long random
+`NIDS_SENSOR_TOKEN` on the server and the same token plus
+`NIDS_SENSOR_SERVER=http://<server-lan-ip>:5000` on each sensor. Run
+`python sensor.py` with capture privileges (and `NIDS_SENSOR_INTERFACE` if
+needed). The agent forwards flow features and DNS query names; the server's
+flow/DNS detectors determine attack classes centrally and emit the same
+alert/explanation fields as its local capture pipeline. The server binds source
+attribution to the HTTP peer IP, validates inputs, and rejects caller-supplied
+classification. Restrict this
+endpoint to trusted hosts and use HTTPS across untrusted links; peer IP
+attribution can be obscured by NAT or a proxy.
 
 ## 6. Browser client
 
@@ -196,8 +220,10 @@ file events remain `accepted`.
    sustained high-rate SYN traffic for DoS.
 6. SHAP attribution, threat assessment, and dashboard publication happen only
    after captured-flow classification during an explicitly authorized packet-test
-   window started by `/dos`, `/scan`, or one of the browser buttons. Ambient
-   traffic is never promoted to an attack alert.
+   window started by `/dos`, `/scan`, or one of the browser buttons. The optional
+   distributed-sensor endpoint independently classifies authenticated flow
+   summaries and DNS queries centrally, publishing matching DoS/PortScan/DNS
+   alert records.
 7. An authorized DoS test is reported as DoS, and an authorized PortScan test
    is reported as PortScan; the two test labels are not mixed.
 8. The monitor displays the selected report in the Attack Explanation Panel,
